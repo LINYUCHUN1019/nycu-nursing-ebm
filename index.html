@@ -133,9 +133,13 @@
             <option value="Evidence-Based Nursing & Patient Safety">主題：實證護理與病人安全</option>
           </select>
 
-          <button type="button" onclick="generateNewArticleAI()" id="btnGenerateAI" class="bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-700 hover:to-indigo-700 text-white text-sm font-semibold px-4 py-2 rounded-xl shadow-sm transition">
+          <button type="button" onclick="generateNewArticleAI(false)" id="btnGenerateAI" class="bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-700 hover:to-indigo-700 text-white text-sm font-semibold px-4 py-2 rounded-xl shadow-sm transition">
             ✨ AI 生成今日新文獻 (全文)
           </button>
+
+          <span id="dailyAutoUpdateStatus" class="text-xs font-medium text-slate-500 bg-slate-100 px-2.5 py-1.5 rounded-xl border border-slate-200">
+            🗓️ 每日自動更新就緒
+          </span>
         </div>
 
         <div class="flex items-center gap-2">
@@ -586,7 +590,7 @@
             <button onclick="toggleKeyVisibility()" type="button" class="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-500 hover:text-slate-800 font-semibold">顯示</button>
           </div>
           <p class="text-[11px] text-slate-500 leading-relaxed">
-            🔒 金鑰僅保存在您裝置的瀏覽器本機，絕不會上傳至 GitHub 或試算表。
+            🔒 金鑰僅保存在您裝置的瀏覽器本機，絕不會上傳至 GitHub 或試算表。填入後系統每天首次開啟網頁時將<strong>自動生成一篇近五年實證醫學新論文</strong>（無需先做題）。
           </p>
         </div>
 
@@ -722,7 +726,7 @@
       }
     ];
 
-    // ==================== STATE MANAGEMENT (LOCALSTORAGE + GAS SYNC + AUTO-DRAFT) ====================
+    // ==================== STATE MANAGEMENT (LOCALSTORAGE + GAS SYNC + AUTO-DRAFT + DAILY AUTO-GEN) ====================
     const STORAGE_KEYS = {
       USER_NAME: 'nycu_ebm_user_name',
       API_KEY: 'nycu_ebm_gemini_api_key',
@@ -733,7 +737,8 @@
       STREAK: 'nycu_ebm_streak_v6',
       PRESCRIPTION: 'nycu_ebm_weekly_rx_v6',
       DRAFTS: 'nycu_ebm_drafts_v6',
-      LAST_ARTICLE_SEL: 'nycu_ebm_last_article_sel_v6'
+      LAST_ARTICLE_SEL: 'nycu_ebm_last_article_sel_v6',
+      LAST_AUTO_GEN_DATE: 'nycu_ebm_last_auto_gen_date_v6'
     };
 
     const ANSWER_FIELD_IDS = [
@@ -748,6 +753,14 @@
       'ans_q3'
     ];
 
+    const TOPIC_ROTATION = [
+      'Critical Care & Mechanical Ventilation',
+      'Sepsis & Hemodynamic Management',
+      'Wound Care & Pressure Injury Prevention',
+      'Geriatric Nursing & Delirium',
+      'Evidence-Based Nursing & Patient Safety'
+    ];
+
     let currentArticle = BUILTIN_ARTICLES[0];
     let hintsEnabled = true;
     let isSideBySide = true;
@@ -760,63 +773,182 @@
     let quizStats = { correct: 0, total: 0, currentAnswer: '' };
     let draftSaveTimer = null;
 
+    // ==================== BULLETPROOF DRAFT STORAGE (LOCALSTORAGE + INDEXEDDB + CLOUD) ====================
+    const IDB_NAME = 'NYCU_EBM_DraftDB_v1';
+    const IDB_STORE = 'drafts';
+
+    function openDraftIDB() {
+      return new Promise((resolve) => {
+        if (!window.indexedDB) return resolve(null);
+        try {
+          const req = indexedDB.open(IDB_NAME, 1);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains(IDB_STORE)) {
+              db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+            }
+          };
+          req.onsuccess = (e) => resolve(e.target.result);
+          req.onerror = () => resolve(null);
+        } catch (e) {
+          resolve(null);
+        }
+      });
+    }
+
+    async function writeDraftIDB(record) {
+      const db = await openDraftIDB();
+      if (!db) return;
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(record);
+      } catch (e) {}
+    }
+
+    async function readDraftIDB(id) {
+      const db = await openDraftIDB();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(IDB_STORE, 'readonly');
+          const req = tx.objectStore(IDB_STORE).get(id);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        } catch (e) {
+          resolve(null);
+        }
+      });
+    }
+
+    async function deleteDraftIDB(id) {
+      const db = await openDraftIDB();
+      if (!db) return;
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(id);
+      } catch (e) {}
+    }
+
     // ==================== INITIALIZATION ====================
-    document.addEventListener('DOMContentLoaded', () => {
+    document.addEventListener('DOMContentLoaded', async () => {
       try {
         loadUserConfigUI();
         populateArticleDropdown();
-        restoreLastActiveArticle();
         bindAutoDraftListeners();
+        await restoreLastActiveArticle();
         updateHeaderBadges();
         setupSelectionListener();
+
         const gasUrl = (localStorage.getItem(STORAGE_KEYS.GAS_URL) || '').trim();
         if (gasUrl) {
-          syncWithCloud(false);
+          await syncWithCloud(false);
         }
+
+        await checkAndRunDailyAutoUpdate();
       } catch (err) {
         console.error('Initialization error:', err);
       }
     });
 
-    function restoreLastActiveArticle() {
+    function getLocalDateKey() {
+      const now = new Date();
+      const y = now.getFullYear();
+      const m = String(now.getMonth() + 1).padStart(2, '0');
+      const d = String(now.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+
+    async function checkAndRunDailyAutoUpdate() {
+      const todayKey = getLocalDateKey();
+      const lastGenDate = localStorage.getItem(STORAGE_KEYS.LAST_AUTO_GEN_DATE) || '';
+      const apiKey = (localStorage.getItem(STORAGE_KEYS.API_KEY) || '').trim();
+      const statusBadge = document.getElementById('dailyAutoUpdateStatus');
+
+      if (!apiKey) {
+        if (statusBadge) {
+          statusBadge.textContent = '🗓️ 設定 API Key 後每日自動更新新文獻';
+          statusBadge.className = 'text-xs font-medium text-amber-800 bg-amber-50 px-2.5 py-1.5 rounded-xl border border-amber-200 cursor-pointer';
+          statusBadge.onclick = openSettingsModal;
+        }
+        return;
+      }
+
+      const customArts = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_ARTICLES) || '[]');
+      const hasTodaySyncedArt = customArts.some(a => a && a.generatedDate === todayKey);
+
+      if (lastGenDate === todayKey || hasTodaySyncedArt) {
+        localStorage.setItem(STORAGE_KEYS.LAST_AUTO_GEN_DATE, todayKey);
+        if (statusBadge) {
+          statusBadge.textContent = `✅ 今日 (${todayKey}) 文獻已自動更新`;
+          statusBadge.className = 'text-xs font-medium text-emerald-700 bg-emerald-50 px-2.5 py-1.5 rounded-xl border border-emerald-200';
+        }
+        return;
+      }
+
+      const dayIndex = Math.floor(Date.now() / 86400000) % TOPIC_ROTATION.length;
+      const topicSelect = document.getElementById('aiTopicSelect');
+      if (topicSelect) {
+        topicSelect.value = TOPIC_ROTATION[dayIndex];
+      }
+
+      if (statusBadge) {
+        statusBadge.textContent = '⏳ 正在自動生成今日最新實證文獻...';
+        statusBadge.className = 'text-xs font-medium text-sky-700 bg-sky-50 px-2.5 py-1.5 rounded-xl border border-sky-200';
+      }
+
+      await generateNewArticleAI(true);
+    }
+
+    async function restoreLastActiveArticle() {
       const lastSel = localStorage.getItem(STORAGE_KEYS.LAST_ARTICLE_SEL) || 'builtin_0';
       const selEl = document.getElementById('articleSelector');
       if (selEl && Array.from(selEl.options).some(opt => opt.value === lastSel)) {
         selEl.value = lastSel;
-        loadSelectedBuiltIn(lastSel);
+        await loadSelectedBuiltIn(lastSel, true);
       } else {
-        renderArticle(BUILTIN_ARTICLES[0]);
+        await renderArticle(BUILTIN_ARTICLES[0]);
       }
     }
 
-    // ==================== AUTO-DRAFT SAVE & RESTORE (PREVENT SWIPE/REFRESH LOSS) ====================
+    // ==================== ZERO-LATENCY AUTO-DRAFT SAVE & RESTORE ====================
     function bindAutoDraftListeners() {
+      const immediateSave = () => {
+        if (currentArticle && currentArticle.id) {
+          saveDraftForArticle(currentArticle.id, false);
+        }
+      };
+
       ANSWER_FIELD_IDS.forEach(id => {
         const el = document.getElementById(id);
         if (!el) return;
-        const handler = () => {
-          updateDraftIndicator('saving');
-          clearTimeout(draftSaveTimer);
-          draftSaveTimer = setTimeout(() => {
-            saveDraftForArticle(currentArticle.id, false);
-          }, 250);
-        };
-        el.addEventListener('input', handler);
-        el.addEventListener('change', handler);
-        el.addEventListener('blur', () => saveDraftForArticle(currentArticle.id, false));
+        el.addEventListener('input', immediateSave);
+        el.addEventListener('change', immediateSave);
+        el.addEventListener('keyup', immediateSave);
+        el.addEventListener('paste', () => setTimeout(immediateSave, 10));
+        el.addEventListener('cut', () => setTimeout(immediateSave, 10));
+        el.addEventListener('blur', immediateSave);
       });
 
+      // Event delegation fallback on the answer column so any input is caught immediately
+      const ansCol = document.getElementById('answerColumn');
+      if (ansCol) {
+        ansCol.addEventListener('input', immediateSave);
+      }
+
+      // Periodic safety heartbeat every 2 seconds while typing/focused
+      setInterval(() => {
+        if (document.activeElement && ANSWER_FIELD_IDS.includes(document.activeElement.id)) {
+          immediateSave();
+        }
+      }, 2000);
+
       // Flush immediately when mobile/desktop browser tab is hidden, swiped away, or reloaded
-      const emergencyFlush = () => {
-        try {
-          saveDraftForArticle(currentArticle.id, false);
-        } catch (e) {}
-      };
-      window.addEventListener('pagehide', emergencyFlush);
-      window.addEventListener('beforeunload', emergencyFlush);
+      window.addEventListener('pagehide', immediateSave);
+      window.addEventListener('beforeunload', immediateSave);
+      window.addEventListener('blur', immediateSave);
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') {
-          emergencyFlush();
+          immediateSave();
         }
       });
     }
@@ -842,18 +974,38 @@
         if (val && val.trim().length > 0) hasContent = true;
       });
 
+      const nowIso = new Date().toISOString();
       if (hasContent) {
-        drafts[articleId] = {
+        const record = {
+          id: articleId,
+          articleTitle: currentArticle?.title || '',
           transMode,
           fields,
-          updatedAt: new Date().toISOString()
+          updatedAt: nowIso
         };
+        drafts[articleId] = record;
+        drafts['__latest_active__'] = record;
+        try {
+          localStorage.setItem(STORAGE_KEYS.DRAFTS, JSON.stringify(drafts));
+        } catch (e) {
+          // If localStorage is full, prune old drafts except current and latest
+          const minimal = { [articleId]: record, '__latest_active__': record };
+          try { localStorage.setItem(STORAGE_KEYS.DRAFTS, JSON.stringify(minimal)); } catch (e2) {}
+        }
+        writeDraftIDB(record);
+        writeDraftIDB({ ...record, id: '__latest_active__' });
       } else {
         delete drafts[articleId];
+        if (drafts['__latest_active__']?.id === articleId) {
+          delete drafts['__latest_active__'];
+        }
+        try {
+          localStorage.setItem(STORAGE_KEYS.DRAFTS, JSON.stringify(drafts));
+        } catch (e) {}
+        deleteDraftIDB(articleId);
       }
 
-      localStorage.setItem(STORAGE_KEYS.DRAFTS, JSON.stringify(drafts));
-      updateDraftIndicator(hasContent ? 'saved' : 'idle', drafts[articleId]?.updatedAt);
+      updateDraftIndicator(hasContent ? 'saved' : 'idle', nowIso);
       if (showNotification) {
         showToast(hasContent ? '已將目前填寫內容安全暫存於本機！' : '目前作答區為空白，無需暫存內容。');
       }
@@ -863,9 +1015,25 @@
       saveDraftForArticle(currentArticle.id, showNotification);
     }
 
-    function restoreDraftForArticle(articleId) {
+    async function restoreDraftForArticle(articleId) {
       const drafts = getAllDrafts();
-      const saved = drafts[articleId];
+      let saved = drafts[articleId];
+
+      // Fallback 1: check IndexedDB if localStorage was cleared by mobile browser
+      if (!saved || !saved.fields) {
+        const idbSaved = await readDraftIDB(articleId);
+        if (idbSaved && idbSaved.fields) {
+          saved = idbSaved;
+        }
+      }
+
+      // Fallback 2: check latest active draft if article title matches
+      if ((!saved || !saved.fields) && drafts['__latest_active__']) {
+        const latest = drafts['__latest_active__'];
+        if (latest.id === articleId || (latest.articleTitle && latest.articleTitle === currentArticle?.title)) {
+          saved = latest;
+        }
+      }
 
       ANSWER_FIELD_IDS.forEach(id => {
         const el = document.getElementById(id);
@@ -876,24 +1044,33 @@
         if (saved.transMode === 'full' || saved.transMode === 'section') {
           setTransMode(saved.transMode, true);
         }
+        let restoredAny = false;
         ANSWER_FIELD_IDS.forEach(id => {
           const el = document.getElementById(id);
-          if (el && typeof saved.fields[id] === 'string') {
+          if (el && typeof saved.fields[id] === 'string' && saved.fields[id].length > 0) {
             el.value = saved.fields[id];
+            restoredAny = true;
           }
         });
-        updateDraftIndicator('restored', saved.updatedAt);
-      } else {
-        updateDraftIndicator('idle');
+        if (restoredAny) {
+          updateDraftIndicator('restored', saved.updatedAt);
+          return;
+        }
       }
+      updateDraftIndicator('idle');
     }
 
     function clearDraftForArticle(articleId) {
       const drafts = getAllDrafts();
-      if (drafts[articleId]) {
-        delete drafts[articleId];
-        localStorage.setItem(STORAGE_KEYS.DRAFTS, JSON.stringify(drafts));
+      delete drafts[articleId];
+      if (drafts['__latest_active__']?.id === articleId) {
+        delete drafts['__latest_active__'];
       }
+      try {
+        localStorage.setItem(STORAGE_KEYS.DRAFTS, JSON.stringify(drafts));
+      } catch (e) {}
+      deleteDraftIDB(articleId);
+      deleteDraftIDB('__latest_active__');
       updateDraftIndicator('idle');
     }
 
@@ -908,7 +1085,7 @@
         badge.textContent = '⏳ 正在自動暫存...';
         badge.className = 'text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full';
       } else if (state === 'saved') {
-        badge.textContent = `💾 已自動暫存 (${timeStr})`;
+        badge.textContent = `💾 已即時暫存 (${timeStr})`;
         badge.className = 'text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full';
       } else if (state === 'restored') {
         badge.textContent = `♻️ 已還原上次暫存 (${timeStr})`;
@@ -1003,6 +1180,9 @@
 
       if (gasUrl.startsWith('https://script.google.com/')) {
         await syncWithCloud(true);
+      }
+      if (key.startsWith('AIza')) {
+        await checkAndRunDailyAutoUpdate();
       }
     }
 
@@ -1175,29 +1355,29 @@
       const sel = document.getElementById('articleSelector');
       const customArts = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_ARTICLES) || '[]');
       let html = '';
+      customArts.forEach((a, idx) => {
+        const dateTag = a.generatedDate ? `[${a.generatedDate}] ` : '';
+        html += `<option value="custom_${idx}">每日實證文獻 ${customArts.length - idx}｜${escapeHtml(dateTag + a.title.slice(0, 38))}... (${escapeHtml(a.year)})</option>`;
+      });
       BUILTIN_ARTICLES.forEach((a, idx) => {
         html += `<option value="builtin_${idx}">內建題庫 ${idx + 1}｜${escapeHtml(a.title.slice(0, 42))}... (${escapeHtml(a.journal)}, ${escapeHtml(a.year)})</option>`;
-      });
-      customArts.forEach((a, idx) => {
-        html += `<option value="custom_${idx}">AI 生成文獻 ${idx + 1}｜${escapeHtml(a.title.slice(0, 40))}... (${escapeHtml(a.year)})</option>`;
       });
       sel.innerHTML = html;
     }
 
-    function loadSelectedBuiltIn(val) {
-      // Save current article draft before switching away
-      if (currentArticle && currentArticle.id) {
+    async function loadSelectedBuiltIn(val, isInitialRestore = false) {
+      if (!isInitialRestore && currentArticle && currentArticle.id) {
         saveDraftForArticle(currentArticle.id, false);
       }
       localStorage.setItem(STORAGE_KEYS.LAST_ARTICLE_SEL, val);
 
       if (val.startsWith('builtin_')) {
         const idx = parseInt(val.split('_')[1], 10);
-        renderArticle(BUILTIN_ARTICLES[idx]);
+        await renderArticle(BUILTIN_ARTICLES[idx]);
       } else if (val.startsWith('custom_')) {
         const idx = parseInt(val.split('_')[1], 10);
         const customArts = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_ARTICLES) || '[]');
-        if (customArts[idx]) renderArticle(customArts[idx]);
+        if (customArts[idx]) await renderArticle(customArts[idx]);
       }
     }
 
@@ -1214,7 +1394,7 @@
       return processed;
     }
 
-    function renderArticle(article) {
+    async function renderArticle(article) {
       currentArticle = article;
       document.getElementById('artBadgeJournal').textContent = article.journal || '';
       document.getElementById('artBadgeYear').textContent = `發表年份：${article.year || ''}`;
@@ -1250,7 +1430,7 @@
 
       document.getElementById('gradingResultCard').classList.add('hidden');
       filterSection('all');
-      restoreDraftForArticle(article.id);
+      await restoreDraftForArticle(article.id);
     }
 
     function filterSection(secKey) {
@@ -1318,15 +1498,22 @@
       }
     }
 
-    async function generateNewArticleAI() {
+    async function generateNewArticleAI(isAutoDaily = false) {
       const topic = document.getElementById('aiTopicSelect').value;
       const btn = document.getElementById('btnGenerateAI');
+      const statusBadge = document.getElementById('dailyAutoUpdateStatus');
       const origText = btn.textContent;
       btn.disabled = true;
-      btn.textContent = '⏳ AI 正在撰寫 5 大章節實證全文...';
+      btn.textContent = isAutoDaily ? '⏳ 自動更新今日新文獻中...' : '⏳ AI 正在撰寫 5 大章節實證全文...';
+
+      const existingTitles = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_ARTICLES) || '[]')
+        .slice(0, 6)
+        .map(a => a.title)
+        .join('; ');
 
       const prompt = `You are a nursing professor at National Yang Ming Chiao Tung University (NYCU) preparing a master's entrance exam reading & translation passage.
-Generate a realistic, high-impact Evidence-Based Medicine (EBM) clinical research article published between 2022 and 2026 on the topic: "${topic}".
+Generate a brand-new, realistic, high-impact Evidence-Based Medicine (EBM) clinical research article published within the last 5 years (2022–2026) on the topic: "${topic}".
+Ensure the study topic and title are distinct from these previous articles: [${existingTitles}].
 The total English length across all 5 sections MUST be comprehensive (around 900 to 1,100 words total) with realistic biostatistical figures (e.g., HR, aOR, RR, 95% CI, p-value, IQR, I²).
 Return strictly valid JSON with this exact schema:
 {
@@ -1362,18 +1549,33 @@ Return strictly valid JSON with this exact schema:
           saveDraftForArticle(currentArticle.id, false);
         }
         const generated = await callGeminiAPI(prompt, true);
+        const todayKey = getLocalDateKey();
         generated.id = 'custom_' + Date.now();
+        generated.generatedDate = todayKey;
+
         const customArts = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_ARTICLES) || '[]');
         customArts.unshift(generated);
         localStorage.setItem(STORAGE_KEYS.CUSTOM_ARTICLES, JSON.stringify(customArts));
+        localStorage.setItem(STORAGE_KEYS.LAST_AUTO_GEN_DATE, todayKey);
+
         populateArticleDropdown();
         document.getElementById('articleSelector').value = 'custom_0';
         localStorage.setItem(STORAGE_KEYS.LAST_ARTICLE_SEL, 'custom_0');
         renderArticle(generated);
         syncWithCloud(false);
-        showToast('已成功生成全新 5 大章節實證醫學考題全文！');
+
+        if (statusBadge) {
+          statusBadge.textContent = `✅ 今日 (${todayKey}) 文獻已自動更新`;
+          statusBadge.className = 'text-xs font-medium text-emerald-700 bg-emerald-50 px-2.5 py-1.5 rounded-xl border border-emerald-200';
+        }
+        showToast(isAutoDaily ? '已自動為您更新今日最新實證醫學文獻！' : '已成功生成全新 5 大章節實證醫學考題全文！');
       } catch (err) {
-        alert(err.message);
+        if (isAutoDaily && statusBadge) {
+          statusBadge.textContent = '⚠️ 自動更新暫停（可點手動生成）';
+          statusBadge.className = 'text-xs font-medium text-amber-800 bg-amber-50 px-2.5 py-1.5 rounded-xl border border-amber-200';
+        } else {
+          alert(err.message);
+        }
       } finally {
         btn.disabled = false;
         btn.textContent = origText;
@@ -1416,7 +1618,6 @@ Return strictly valid JSON with this exact schema:
     }
 
     async function submitForGrading() {
-      // Ensure latest input is safely cached before API call
       if (currentArticle?.id) {
         saveDraftForArticle(currentArticle.id, false);
       }
@@ -1520,7 +1721,7 @@ Return strictly valid JSON with this exact structure (all feedback in Traditiona
     }
 
     function updateDailyStreak() {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = getLocalDateKey();
       const streak = JSON.parse(localStorage.getItem(STORAGE_KEYS.STREAK) || '{"count":0,"lastDate":""}');
       if (streak.lastDate !== today) {
         const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
