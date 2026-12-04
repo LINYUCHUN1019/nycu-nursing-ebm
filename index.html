@@ -119,29 +119,8 @@
       <!-- Control Bar -->
       <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-2.5">
-          <select id="articleSelector" onchange="loadSelectedBuiltIn(this.value)" class="bg-slate-50 border border-slate-300 text-slate-800 text-sm rounded-xl px-3 py-2 font-medium focus:ring-2 focus:ring-sky-500 focus:outline-none max-w-xs sm:max-w-md">
-            <option value="builtin_0">內建題庫 1｜ICU 早期下床活動與呼吸器脫離 (Lancet Respir Med, 2024)</option>
-            <option value="builtin_1">內建題庫 2｜慢性傷口銀離子敷料與生物膜清除系統性回顧 (Cochrane, 2025)</option>
-            <option value="builtin_2">內建題庫 3｜高齡急重症譫妄預防之非藥物組合式照護 (JAMA Intern Med, 2023)</option>
-          </select>
-
-          <select id="aiJournalFilter" class="bg-indigo-50 border border-indigo-200 text-indigo-900 text-sm rounded-xl px-3 py-2 font-medium focus:ring-2 focus:ring-indigo-500 focus:outline-none">
-            <option value="ALL_TOP">期刊：各大國際醫學與護理頂刊 (2022–2026)</option>
-            <option value="BIG_FOUR">四大綜合醫學頂刊 (NEJM / Lancet / JAMA / BMJ)</option>
-            <option value="CRITICAL_CARE">急重症權威期刊 (Intensive Care Med / Crit Care Med / Chest)</option>
-            <option value="NURSING_COCHRANE">實證護理與 Cochrane (IJNS / JAN / Cochrane)</option>
-          </select>
-
-          <select id="aiTopicSelect" class="bg-sky-50 border border-sky-200 text-sky-900 text-sm rounded-xl px-3 py-2 font-medium focus:ring-2 focus:ring-sky-500 focus:outline-none">
-            <option value="Critical Care & Mechanical Ventilation">主題：急重症與呼吸器照護</option>
-            <option value="Sepsis & Hemodynamic Management">主題：敗血症與血流動力學</option>
-            <option value="Wound Care & Pressure Injury Prevention">主題：實證傷口與壓傷預防</option>
-            <option value="Geriatric Nursing & Delirium">主題：高齡護理與譫妄照護</option>
-            <option value="Evidence-Based Nursing & Patient Safety">主題：實證護理與病人安全</option>
-          </select>
-
           <button type="button" onclick="generateNewArticleAI(false)" id="btnGenerateAI" class="bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-700 hover:to-indigo-700 text-white text-sm font-semibold px-4 py-2 rounded-xl shadow-sm transition">
-            ✨ 實證檢索＋AI 生成今日新文獻
+            ✨ AI 生成今日新文獻 (近五年頂刊)
           </button>
           <button type="button" onclick="instantSwitchArticle()" id="btnInstantSwap" class="bg-slate-800 hover:bg-slate-700 text-white text-sm font-semibold px-3.5 py-2 rounded-xl shadow-sm transition" title="不重複即時更換一篇全新近五年實證文獻">
             🔄 即時換一篇
@@ -994,11 +973,24 @@
     }
 
     async function restoreLastActiveArticle() {
-      const lastSel = localStorage.getItem(STORAGE_KEYS.LAST_ARTICLE_SEL) || 'builtin_0';
-      const selEl = document.getElementById('articleSelector');
-      if (selEl && Array.from(selEl.options).some(opt => opt.value === lastSel)) {
-        selEl.value = lastSel;
-        await loadSelectedBuiltIn(lastSel, true);
+      const lastSel = localStorage.getItem(STORAGE_KEYS.LAST_ARTICLE_SEL) || 'custom_0';
+      const customArts = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_ARTICLES) || '[]');
+      if (lastSel.startsWith('custom_')) {
+        const idx = parseInt(lastSel.split('_')[1], 10);
+        if (customArts[idx]) {
+          await renderArticle(customArts[idx]);
+          return;
+        }
+      }
+      if (lastSel.startsWith('builtin_')) {
+        const idx = parseInt(lastSel.split('_')[1], 10);
+        if (BUILTIN_ARTICLES[idx]) {
+          await renderArticle(BUILTIN_ARTICLES[idx]);
+          return;
+        }
+      }
+      if (customArts.length > 0) {
+        await renderArticle(customArts[0]);
       } else {
         await renderArticle(BUILTIN_ARTICLES[0]);
       }
@@ -1353,11 +1345,7 @@
       localHist.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
       localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(localHist));
 
-      const prevSel = document.getElementById('articleSelector')?.value;
       populateArticleDropdown();
-      if (prevSel && Array.from(document.getElementById('articleSelector').options).some(o => o.value === prevSel)) {
-        document.getElementById('articleSelector').value = prevSel;
-      }
       updateHeaderBadges();
     }
 
@@ -1532,7 +1520,20 @@
       return JSON.parse(cleaned);
     }
 
-    async function callGeminiAPI(promptText, expectJson = false, retries = 1) {
+    function validateGeneratedArticleSchema(obj) {
+      if (!obj || typeof obj !== 'object') return false;
+      if (!obj.title || typeof obj.title !== 'string' || obj.title.trim().length < 10) return false;
+      if (!obj.sections || typeof obj.sections !== 'object') return false;
+      const reqSecs = ['abstract', 'introduction', 'methods', 'results', 'discussion'];
+      for (const s of reqSecs) {
+        if (!obj.sections[s] || typeof obj.sections[s] !== 'string' || obj.sections[s].trim().length < 120) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    async function callGeminiAPI(promptText, expectJson = false, retries = 2, validateArticle = false) {
       const apiKey = (localStorage.getItem(STORAGE_KEYS.API_KEY) || '').trim();
       if (!apiKey) {
         openSettingsModal();
@@ -1548,29 +1549,37 @@
       };
 
       for (let attempt = 0; attempt <= retries; attempt++) {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
-        });
-
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          const msg = errData?.error?.message || `API 請求失敗 (${res.status})`;
-          if (attempt === retries) throw new Error(msg);
-          continue;
-        }
-
-        const data = await res.json();
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        if (!expectJson) return rawText;
-
         try {
-          return extractCleanJson(rawText);
-        } catch (parseErr) {
-          if (attempt === retries) {
-            throw new Error('AI 回傳格式解析異常，請再點擊一次重新生成。');
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+          });
+
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            const msg = errData?.error?.message || `API 請求失敗 (${res.status})`;
+            if (attempt === retries) throw new Error(msg);
+            await new Promise(r => setTimeout(r, 600));
+            continue;
           }
+
+          const data = await res.json();
+          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          if (!expectJson) return rawText;
+
+          const parsed = extractCleanJson(rawText);
+          if (validateArticle && !validateGeneratedArticleSchema(parsed)) {
+            if (attempt === retries) {
+              throw new Error('生成的文獻段落不完整，請再點擊一次重新生成。');
+            }
+            await new Promise(r => setTimeout(r, 500));
+            continue;
+          }
+          return parsed;
+        } catch (err) {
+          if (attempt === retries) throw err;
+          await new Promise(r => setTimeout(r, 600));
         }
       }
     }
@@ -1578,6 +1587,7 @@
     // ==================== ARTICLE RENDERING, INSTANT SWAP & AI GENERATION ====================
     function populateArticleDropdown() {
       const sel = document.getElementById('articleSelector');
+      if (!sel) return;
       const customArts = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_ARTICLES) || '[]');
       let html = '';
       customArts.forEach((a, idx) => {
@@ -1607,25 +1617,37 @@
       }
     }
 
+    let topicCycleIndex = 0;
+
+    function getNextRotatedTopic() {
+      const topicSel = document.getElementById('aiTopicSelect');
+      if (topicSel && topicSel.options.length > 0) {
+        topicSel.selectedIndex = (topicSel.selectedIndex + 1) % topicSel.options.length;
+        return topicSel.value;
+      }
+      topicCycleIndex = (topicCycleIndex + 1) % TOPIC_ROTATION.length;
+      return TOPIC_ROTATION[topicCycleIndex];
+    }
+
     async function instantSwitchArticle() {
       const apiKey = (localStorage.getItem(STORAGE_KEYS.API_KEY) || '').trim();
       if (apiKey) {
-        // Rotate to next clinical topic automatically for instant fresh non-duplicate EBM article
-        const topicSel = document.getElementById('aiTopicSelect');
-        if (topicSel) {
-          topicSel.selectedIndex = (topicSel.selectedIndex + 1) % topicSel.options.length;
-        }
+        getNextRotatedTopic();
         await generateNewArticleAI(false);
         return;
       }
 
-      // Offline fallback: cycle to another unseen/different article in local library
-      const sel = document.getElementById('articleSelector');
-      if (sel && sel.options.length > 1) {
-        const nextIdx = (sel.selectedIndex + 1) % sel.options.length;
-        sel.selectedIndex = nextIdx;
-        await loadSelectedBuiltIn(sel.value, false);
-        showToast('已為您切換至下一篇實證文獻（設定 API Key 可即時檢索全球最新論文）！');
+      // Offline fallback: cycle cleanly across all saved custom articles + 6 built-in 2023–2025 top-journal articles
+      const customArts = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_ARTICLES) || '[]');
+      const allPool = [
+        ...customArts.map((a, i) => ({ key: `custom_${i}`, art: a })),
+        ...BUILTIN_ARTICLES.map((a, i) => ({ key: `builtin_${i}`, art: a }))
+      ];
+      if (allPool.length > 1) {
+        const curIdx = allPool.findIndex(item => item.art.id === currentArticle?.id);
+        const nextItem = allPool[(curIdx + 1 + allPool.length) % allPool.length];
+        await loadSelectedBuiltIn(nextItem.key, false);
+        showToast(`已切換至下一篇近五年頂刊實證文獻（${nextItem.art.journal}, ${nextItem.art.year}）！`);
       }
     }
 
@@ -1747,7 +1769,7 @@
     }
 
     async function generateNewArticleAI(isAutoDaily = false) {
-      const topic = document.getElementById('aiTopicSelect').value;
+      const topic = document.getElementById('aiTopicSelect')?.value || TOPIC_ROTATION[topicCycleIndex % TOPIC_ROTATION.length];
       const btn = document.getElementById('btnGenerateAI');
       const swapBtn = document.getElementById('btnInstantSwap');
       const statusBadge = document.getElementById('dailyAutoUpdateStatus');
@@ -1856,7 +1878,7 @@ Return strictly valid JSON with this exact schema:
         if (currentArticle?.id) {
           saveDraftForArticle(currentArticle.id, false);
         }
-        const generated = await callGeminiAPI(prompt, true, 1);
+        const generated = await callGeminiAPI(prompt, true, 2, true);
 
         // Verify non-duplicate title before saving
         const normNewTitle = (generated.title || '').toLowerCase().replace(/\.$/, '').trim();
@@ -1876,7 +1898,7 @@ Return strictly valid JSON with this exact schema:
         localStorage.setItem(STORAGE_KEYS.LAST_AUTO_GEN_DATE, todayKey);
 
         populateArticleDropdown();
-        document.getElementById('articleSelector').value = 'custom_0';
+        const selEl = document.getElementById('articleSelector'); if (selEl) selEl.value = 'custom_0';
         localStorage.setItem(STORAGE_KEYS.LAST_ARTICLE_SEL, 'custom_0');
         await renderArticle(generated);
         syncWithCloud(false);
