@@ -1438,6 +1438,12 @@
         return true;
       }
 
+      const GEMINI_MODEL_CANDIDATES = [
+        'gemini-3.5-flash-lite',
+        'gemini-3-flash-preview',
+        'gemini-2.5-flash-lite'
+      ];
+
       async function callGeminiAPI(promptText, expectJson, retries, validateArticle) {
         const maxRetries = typeof retries === 'number' ? retries : 2;
         const apiKey = (localStorage.getItem(STORAGE_KEYS.API_KEY) || '').trim();
@@ -1446,7 +1452,6 @@
           throw new Error('請先在設定視窗填入您的 Gemini API Key，即可啟用實證檢索與教授批改功能！');
         }
 
-        const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' + encodeURIComponent(apiKey);
         const body = {
           contents: [{ parts: [{ text: promptText }] }],
           generationConfig: expectJson
@@ -1454,40 +1459,57 @@
             : { temperature: 0.5 }
         };
 
-        for (let attempt = 0; attempt <= maxRetries; attempt++) {
-          try {
-            const res = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(body)
-            });
+        let lastError = null;
+        for (let mIdx = 0; mIdx < GEMINI_MODEL_CANDIDATES.length; mIdx++) {
+          const modelName = GEMINI_MODEL_CANDIDATES[mIdx];
+          const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName + ':generateContent?key=' + encodeURIComponent(apiKey);
 
-            if (!res.ok) {
-              const errData = await res.json().catch(() => ({}));
-              const msg = (errData && errData.error && errData.error.message) ? errData.error.message : ('API 請求失敗 (' + res.status + ')');
-              if (attempt === maxRetries) throw new Error(msg);
-              await new Promise(r => setTimeout(r, 600));
-              continue;
-            }
+          for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            try {
+              const res = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+              });
 
-            const data = await res.json();
-            const rawText = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts[0] && data.candidates[0].content.parts[0].text) || '';
-            if (!expectJson) return rawText;
-
-            const parsed = extractCleanJson(rawText);
-            if (validateArticle && !validateGeneratedArticleSchema(parsed)) {
-              if (attempt === maxRetries) {
-                throw new Error('生成的文獻段落不完整，請再點擊一次重新生成。');
+              if (!res.ok) {
+                const errData = await res.json().catch(() => ({}));
+                const msg = (errData && errData.error && errData.error.message) ? errData.error.message : ('API 請求失敗 (' + res.status + ')');
+                lastError = new Error(msg);
+                // If model is unavailable/not found for this key, switch immediately to next candidate model
+                if (res.status === 404 || msg.indexOf('no longer available') !== -1 || msg.indexOf('not found') !== -1) {
+                  break;
+                }
+                if (attempt < maxRetries) {
+                  await new Promise(r => setTimeout(r, 600));
+                  continue;
+                }
+                break;
               }
-              await new Promise(r => setTimeout(r, 500));
-              continue;
+
+              const data = await res.json();
+              const rawText = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts[0] && data.candidates[0].content.parts[0].text) || '';
+              if (!expectJson) return rawText;
+
+              const parsed = extractCleanJson(rawText);
+              if (validateArticle && !validateGeneratedArticleSchema(parsed)) {
+                lastError = new Error('生成的文獻段落不完整，請再點擊一次重新生成。');
+                if (attempt < maxRetries) {
+                  await new Promise(r => setTimeout(r, 500));
+                  continue;
+                }
+                break;
+              }
+              return parsed;
+            } catch (err) {
+              lastError = err;
+              if (attempt < maxRetries) {
+                await new Promise(r => setTimeout(r, 600));
+              }
             }
-            return parsed;
-          } catch (err) {
-            if (attempt === maxRetries) throw err;
-            await new Promise(r => setTimeout(r, 600));
           }
         }
+        throw lastError || new Error('AI 服務暫時無法連線，請確認 API Key 或稍後再試。');
       }
 
       // ==================== ARTICLE RENDERING, DAILY AUTO-UPDATE & INSTANT SWAP ====================
