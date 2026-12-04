@@ -214,10 +214,18 @@
         <div id="answerColumn" class="lg:col-span-6 space-y-5">
           <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-4">
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-              <h3 class="font-bold text-slate-900">✍️ 第一部分：學術英文中譯作答區</h3>
-              <div class="flex bg-slate-100 p-1 rounded-xl text-xs font-semibold">
-                <button type="button" onclick="setTransMode('section')" id="btnTransSection" class="px-2.5 py-1 rounded-lg bg-white text-sky-700 shadow-sm transition">逐段分章節翻譯</button>
-                <button type="button" onclick="setTransMode('full')" id="btnTransFull" class="px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 transition">整篇全文作答框</button>
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="font-bold text-slate-900">✍️ 第一部分：學術英文中譯作答區</h3>
+                <span id="draftSaveIndicator" class="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">💾 自動暫存已啟用</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick="manualSaveDraft(true)" class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition" title="立即儲存目前填寫的草稿進度">
+                  💾 立即暫存
+                </button>
+                <div class="flex bg-slate-100 p-1 rounded-xl text-xs font-semibold">
+                  <button type="button" onclick="setTransMode('section')" id="btnTransSection" class="px-2.5 py-1 rounded-lg bg-white text-sky-700 shadow-sm transition">逐段分章節翻譯</button>
+                  <button type="button" onclick="setTransMode('full')" id="btnTransFull" class="px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 transition">整篇全文作答框</button>
+                </div>
               </div>
             </div>
 
@@ -274,7 +282,7 @@
             </div>
 
             <div class="pt-2 flex flex-wrap items-center justify-between gap-3">
-              <button type="button" onclick="clearCurrentAnswers()" class="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 transition">
+              <button type="button" onclick="clearCurrentAnswers(true)" class="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 transition">
                 清空作答區
               </button>
               <button type="button" onclick="submitForGrading()" id="btnSubmitGrade" class="flex-1 sm:flex-none px-6 py-2.5 rounded-xl text-sm font-bold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 shadow-md transition">
@@ -714,7 +722,7 @@
       }
     ];
 
-    // ==================== STATE MANAGEMENT (LOCALSTORAGE + GAS SYNC) ====================
+    // ==================== STATE MANAGEMENT (LOCALSTORAGE + GAS SYNC + AUTO-DRAFT) ====================
     const STORAGE_KEYS = {
       USER_NAME: 'nycu_ebm_user_name',
       API_KEY: 'nycu_ebm_gemini_api_key',
@@ -723,8 +731,22 @@
       VOCAB: 'nycu_ebm_vocab_v6',
       CUSTOM_ARTICLES: 'nycu_ebm_custom_articles_v6',
       STREAK: 'nycu_ebm_streak_v6',
-      PRESCRIPTION: 'nycu_ebm_weekly_rx_v6'
+      PRESCRIPTION: 'nycu_ebm_weekly_rx_v6',
+      DRAFTS: 'nycu_ebm_drafts_v6',
+      LAST_ARTICLE_SEL: 'nycu_ebm_last_article_sel_v6'
     };
+
+    const ANSWER_FIELD_IDS = [
+      'trans_abstract',
+      'trans_introduction',
+      'trans_methods',
+      'trans_results',
+      'trans_discussion',
+      'trans_full_text',
+      'ans_q1',
+      'ans_q2',
+      'ans_q3'
+    ];
 
     let currentArticle = BUILTIN_ARTICLES[0];
     let hintsEnabled = true;
@@ -736,13 +758,15 @@
     let vocabFilter = 'all';
     let fcIndex = 0;
     let quizStats = { correct: 0, total: 0, currentAnswer: '' };
+    let draftSaveTimer = null;
 
     // ==================== INITIALIZATION ====================
     document.addEventListener('DOMContentLoaded', () => {
       try {
         loadUserConfigUI();
         populateArticleDropdown();
-        renderArticle(BUILTIN_ARTICLES[0]);
+        restoreLastActiveArticle();
+        bindAutoDraftListeners();
         updateHeaderBadges();
         setupSelectionListener();
         const gasUrl = (localStorage.getItem(STORAGE_KEYS.GAS_URL) || '').trim();
@@ -753,6 +777,147 @@
         console.error('Initialization error:', err);
       }
     });
+
+    function restoreLastActiveArticle() {
+      const lastSel = localStorage.getItem(STORAGE_KEYS.LAST_ARTICLE_SEL) || 'builtin_0';
+      const selEl = document.getElementById('articleSelector');
+      if (selEl && Array.from(selEl.options).some(opt => opt.value === lastSel)) {
+        selEl.value = lastSel;
+        loadSelectedBuiltIn(lastSel);
+      } else {
+        renderArticle(BUILTIN_ARTICLES[0]);
+      }
+    }
+
+    // ==================== AUTO-DRAFT SAVE & RESTORE (PREVENT SWIPE/REFRESH LOSS) ====================
+    function bindAutoDraftListeners() {
+      ANSWER_FIELD_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const handler = () => {
+          updateDraftIndicator('saving');
+          clearTimeout(draftSaveTimer);
+          draftSaveTimer = setTimeout(() => {
+            saveDraftForArticle(currentArticle.id, false);
+          }, 250);
+        };
+        el.addEventListener('input', handler);
+        el.addEventListener('change', handler);
+        el.addEventListener('blur', () => saveDraftForArticle(currentArticle.id, false));
+      });
+
+      // Flush immediately when mobile/desktop browser tab is hidden, swiped away, or reloaded
+      const emergencyFlush = () => {
+        try {
+          saveDraftForArticle(currentArticle.id, false);
+        } catch (e) {}
+      };
+      window.addEventListener('pagehide', emergencyFlush);
+      window.addEventListener('beforeunload', emergencyFlush);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          emergencyFlush();
+        }
+      });
+    }
+
+    function getAllDrafts() {
+      try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEYS.DRAFTS) || '{}');
+      } catch (e) {
+        return {};
+      }
+    }
+
+    function saveDraftForArticle(articleId, showNotification = false) {
+      if (!articleId) return;
+      const drafts = getAllDrafts();
+      const fields = {};
+      let hasContent = false;
+
+      ANSWER_FIELD_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        const val = el ? el.value : '';
+        fields[id] = val;
+        if (val && val.trim().length > 0) hasContent = true;
+      });
+
+      if (hasContent) {
+        drafts[articleId] = {
+          transMode,
+          fields,
+          updatedAt: new Date().toISOString()
+        };
+      } else {
+        delete drafts[articleId];
+      }
+
+      localStorage.setItem(STORAGE_KEYS.DRAFTS, JSON.stringify(drafts));
+      updateDraftIndicator(hasContent ? 'saved' : 'idle', drafts[articleId]?.updatedAt);
+      if (showNotification) {
+        showToast(hasContent ? '已將目前填寫內容安全暫存於本機！' : '目前作答區為空白，無需暫存內容。');
+      }
+    }
+
+    function manualSaveDraft(showNotification = true) {
+      saveDraftForArticle(currentArticle.id, showNotification);
+    }
+
+    function restoreDraftForArticle(articleId) {
+      const drafts = getAllDrafts();
+      const saved = drafts[articleId];
+
+      ANSWER_FIELD_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      });
+
+      if (saved && saved.fields) {
+        if (saved.transMode === 'full' || saved.transMode === 'section') {
+          setTransMode(saved.transMode, true);
+        }
+        ANSWER_FIELD_IDS.forEach(id => {
+          const el = document.getElementById(id);
+          if (el && typeof saved.fields[id] === 'string') {
+            el.value = saved.fields[id];
+          }
+        });
+        updateDraftIndicator('restored', saved.updatedAt);
+      } else {
+        updateDraftIndicator('idle');
+      }
+    }
+
+    function clearDraftForArticle(articleId) {
+      const drafts = getAllDrafts();
+      if (drafts[articleId]) {
+        delete drafts[articleId];
+        localStorage.setItem(STORAGE_KEYS.DRAFTS, JSON.stringify(drafts));
+      }
+      updateDraftIndicator('idle');
+    }
+
+    function updateDraftIndicator(state, isoTime) {
+      const badge = document.getElementById('draftSaveIndicator');
+      if (!badge) return;
+      const timeStr = isoTime
+        ? new Date(isoTime).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        : '';
+
+      if (state === 'saving') {
+        badge.textContent = '⏳ 正在自動暫存...';
+        badge.className = 'text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full';
+      } else if (state === 'saved') {
+        badge.textContent = `💾 已自動暫存 (${timeStr})`;
+        badge.className = 'text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full';
+      } else if (state === 'restored') {
+        badge.textContent = `♻️ 已還原上次暫存 (${timeStr})`;
+        badge.className = 'text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200 px-2 py-0.5 rounded-full';
+      } else {
+        badge.textContent = '💾 自動暫存已啟用';
+        badge.className = 'text-[11px] font-medium text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full';
+      }
+    }
 
     function escapeHtml(str) {
       if (str === null || str === undefined) return '';
@@ -886,7 +1051,6 @@
     }
 
     function mergeCloudDataIntoLocal(data) {
-      // Merge Vocab
       const localVocab = JSON.parse(localStorage.getItem(STORAGE_KEYS.VOCAB) || '[]');
       const vocabMap = new Map(localVocab.map(v => [v.word.toLowerCase(), v]));
       (data.vocab || []).forEach(v => {
@@ -896,7 +1060,6 @@
       });
       localStorage.setItem(STORAGE_KEYS.VOCAB, JSON.stringify(Array.from(vocabMap.values())));
 
-      // Merge Custom Articles
       const localArts = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_ARTICLES) || '[]');
       const artIds = new Set(localArts.map(a => a.id));
       (data.customArticles || []).forEach(a => {
@@ -906,7 +1069,6 @@
       });
       localStorage.setItem(STORAGE_KEYS.CUSTOM_ARTICLES, JSON.stringify(localArts));
 
-      // Merge History
       const localHist = JSON.parse(localStorage.getItem(STORAGE_KEYS.HISTORY) || '[]');
       const histIds = new Set(localHist.map(h => h.id));
       (data.history || []).forEach(h => {
@@ -917,7 +1079,11 @@
       localHist.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
       localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(localHist));
 
+      const prevSel = document.getElementById('articleSelector')?.value;
       populateArticleDropdown();
+      if (prevSel && Array.from(document.getElementById('articleSelector').options).some(o => o.value === prevSel)) {
+        document.getElementById('articleSelector').value = prevSel;
+      }
       updateHeaderBadges();
     }
 
@@ -1019,6 +1185,12 @@
     }
 
     function loadSelectedBuiltIn(val) {
+      // Save current article draft before switching away
+      if (currentArticle && currentArticle.id) {
+        saveDraftForArticle(currentArticle.id, false);
+      }
+      localStorage.setItem(STORAGE_KEYS.LAST_ARTICLE_SEL, val);
+
       if (val.startsWith('builtin_')) {
         const idx = parseInt(val.split('_')[1], 10);
         renderArticle(BUILTIN_ARTICLES[idx]);
@@ -1078,6 +1250,7 @@
 
       document.getElementById('gradingResultCard').classList.add('hidden');
       filterSection('all');
+      restoreDraftForArticle(article.id);
     }
 
     function filterSection(secKey) {
@@ -1122,7 +1295,7 @@
       }
     }
 
-    function setTransMode(mode) {
+    function setTransMode(mode, skipSave = false) {
       transMode = mode;
       const secBox = document.getElementById('sectionTransInputs');
       const fullBox = document.getElementById('fullTransInput');
@@ -1139,6 +1312,9 @@
         fullBox.classList.remove('hidden');
         btnFull.className = 'px-2.5 py-1 rounded-lg bg-white text-sky-700 shadow-sm transition';
         btnSec.className = 'px-2.5 py-1 rounded-lg text-slate-600 hover:text-slate-900 transition';
+      }
+      if (!skipSave && currentArticle?.id) {
+        saveDraftForArticle(currentArticle.id, false);
       }
     }
 
@@ -1182,6 +1358,9 @@ Return strictly valid JSON with this exact schema:
 }`;
 
       try {
+        if (currentArticle?.id) {
+          saveDraftForArticle(currentArticle.id, false);
+        }
         const generated = await callGeminiAPI(prompt, true);
         generated.id = 'custom_' + Date.now();
         const customArts = JSON.parse(localStorage.getItem(STORAGE_KEYS.CUSTOM_ARTICLES) || '[]');
@@ -1189,8 +1368,8 @@ Return strictly valid JSON with this exact schema:
         localStorage.setItem(STORAGE_KEYS.CUSTOM_ARTICLES, JSON.stringify(customArts));
         populateArticleDropdown();
         document.getElementById('articleSelector').value = 'custom_0';
+        localStorage.setItem(STORAGE_KEYS.LAST_ARTICLE_SEL, 'custom_0');
         renderArticle(generated);
-        clearCurrentAnswers();
         syncWithCloud(false);
         showToast('已成功生成全新 5 大章節實證醫學考題全文！');
       } catch (err) {
@@ -1219,14 +1398,29 @@ Return strictly valid JSON with this exact schema:
       };
     }
 
-    function clearCurrentAnswers() {
-      ['trans_abstract', 'trans_introduction', 'trans_methods', 'trans_results', 'trans_discussion', 'trans_full_text', 'ans_q1', 'ans_q2', 'ans_q3'].forEach(id => {
-        document.getElementById(id).value = '';
+    function clearCurrentAnswers(askConfirm = false) {
+      if (askConfirm) {
+        const hasAny = ANSWER_FIELD_IDS.some(id => (document.getElementById(id)?.value || '').trim().length > 0);
+        if (hasAny && !confirm('確定要清空目前填寫的翻譯與考題暫存內容嗎？')) {
+          return;
+        }
+      }
+      ANSWER_FIELD_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
       });
       document.getElementById('gradingResultCard').classList.add('hidden');
+      if (currentArticle?.id) {
+        clearDraftForArticle(currentArticle.id);
+      }
     }
 
     async function submitForGrading() {
+      // Ensure latest input is safely cached before API call
+      if (currentArticle?.id) {
+        saveDraftForArticle(currentArticle.id, false);
+      }
+
       const transObj = getUserTranslationBundle();
       const q1 = document.getElementById('ans_q1').value.trim();
       const q2 = document.getElementById('ans_q2').value.trim();
@@ -1488,7 +1682,7 @@ Return strictly valid JSON with this exact structure (all feedback in Traditiona
     function reattemptCurrentHistory() {
       if (!activeHistoryRecord) return;
       renderArticle(activeHistoryRecord.article);
-      clearCurrentAnswers();
+      clearCurrentAnswers(false);
       switchMainTab('practice');
       showToast('已載入該篇論文至作答區，送出後將自動計算進步分差！');
     }
@@ -1900,6 +2094,9 @@ Return strictly valid JSON:
 
     // ==================== NAVIGATION & UTILITIES ====================
     function switchMainTab(tabName) {
+      if (currentArticle?.id) {
+        saveDraftForArticle(currentArticle.id, false);
+      }
       ['practice', 'history', 'weekly', 'vocab'].forEach(t => {
         document.getElementById(`view-${t}`).classList.toggle('hidden', t !== tabName);
         const btn = document.getElementById(`tab-${t}`);
